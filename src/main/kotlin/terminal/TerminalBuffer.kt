@@ -41,6 +41,8 @@ class TerminalBuffer(
 
     // Scrollback history. First = oldest line, last = most recent line
     private val scrollback: ArrayDeque<Array<Cell>> = ArrayDeque()
+    // Number of lines the user is scrolled up from the live bottom.
+    private var viewportOffsetFromBottom: Int = 0
 
     val scrollbackSize: Int
         get() = scrollback.size
@@ -117,11 +119,13 @@ class TerminalBuffer(
             screen[row] = blankLine()
         }
         setCursorPosition(0, 0)
+        clampViewport()
     }
 
     fun clearScreenAndScrollback() {
         clearScreen()
         scrollback.clear()
+        viewportOffsetFromBottom = 0
     }
 
     fun insertEmptyLine() {
@@ -129,12 +133,16 @@ class TerminalBuffer(
             scrollback.removeFirst()
         }
         scrollback.addLast(screen[0])
+        if (viewportOffsetFromBottom > 0) {
+            viewportOffsetFromBottom++
+        }
 
         // Shift all lines up
         for (row in 0 until height - 1) {
             screen[row] = screen[row + 1]
         }
         screen[height - 1] = blankLine()
+        clampViewport()
     }
 
     fun fillLine(row: Int, ch: Char?) {
@@ -188,6 +196,34 @@ class TerminalBuffer(
     }
 
     // ----------------
+    // Viewport
+    // ----------------
+
+    fun getViewportOffset(): Int = viewportOffsetFromBottom
+
+    fun scrollViewportUp(lines: Int = 1) {
+        require(lines >= 0) { "Lines must be >= 0" }
+        viewportOffsetFromBottom = clamp(viewportOffsetFromBottom + lines, 0, maxViewportOffset())
+    }
+
+    fun scrollViewportDown(lines: Int = 1) {
+        require(lines >= 0) { "Lines must be >= 0" }
+        viewportOffsetFromBottom = clamp(viewportOffsetFromBottom - lines, 0, maxViewportOffset())
+    }
+
+    fun resetViewportToBottom() {
+        viewportOffsetFromBottom = 0
+    }
+
+    fun getViewportLine(row: Int): String {
+        require(row in 0 until height) { "Row out of bounds" }
+        return lineToString(viewportLineCells(row))
+    }
+
+    fun getViewportContent(): String =
+        (0 until height).joinToString("\n") { row -> getViewportLine(row) }
+
+    // ----------------
     // Editing
     // ----------------
 
@@ -210,20 +246,24 @@ class TerminalBuffer(
 
 
     /**
-     * Returns a visual representation of the screen with a border and cursor marker.
+     * Returns a visual representation of the screen (terminal viewport) with a border and cursor marker.
      * Useful for debugging and test output.
      */
     override fun toString(): String = buildString {
         val border = "+" + "-".repeat(width) + "+"
+        val topIndex = viewportTopCombinedIndex()
+        val cursorCombinedIndex = scrollback.size + cursorY
         appendLine(border)
 
-        for (y in 0 until height) {
+        for (viewportRow in 0 until height) {
             append('|')
+            val line = viewportLineCells(viewportRow)
+            val combinedRowIndex = topIndex + viewportRow
             for (x in 0 until width) {
-                if (x == cursorX && y == cursorY) {
+                if (x == cursorX && combinedRowIndex == cursorCombinedIndex) {
                     append('█')  // cursor marker
                 } else {
-                    val ch = screen[y][x].ch
+                    val ch = line[x].ch
                     append(ch ?: ' ')
                 }
             }
@@ -231,7 +271,11 @@ class TerminalBuffer(
         }
 
         appendLine(border)
-        append("Cursor: ($cursorX, $cursorY)  Scrollback: ${scrollback.size}/$maxScrollbackLines lines")
+        append(
+            "Cursor: ($cursorX, $cursorY)  " +
+                "Scrollback: ${scrollback.size}/$maxScrollbackLines lines  " +
+                "Viewport offset: $viewportOffsetFromBottom"
+        )
     }
 
 
@@ -248,6 +292,26 @@ class TerminalBuffer(
         return line.joinToString("") { cell ->
             val ch = cell.ch
             ch?.toString() ?: " "
+        }
+    }
+
+    private fun maxViewportOffset(): Int = scrollback.size
+
+    private fun clampViewport() {
+        viewportOffsetFromBottom = clamp(viewportOffsetFromBottom, 0, maxViewportOffset())
+    }
+
+    private fun viewportTopCombinedIndex(): Int {
+        val totalLines = scrollback.size + height
+        return max(0, totalLines - height - viewportOffsetFromBottom)
+    }
+
+    private fun viewportLineCells(viewportRow: Int): Array<Cell> {
+        val combinedIndex = viewportTopCombinedIndex() + viewportRow
+        return if (combinedIndex < scrollback.size) {
+            scrollback[combinedIndex]
+        } else {
+            screen[combinedIndex - scrollback.size]
         }
     }
 
