@@ -187,6 +187,27 @@ class TerminalBuffer(
         return lineToString(scrollback[lineIndex])
     }
 
+    // ----------------
+    // Editing
+    // ----------------
+
+    fun write(text: String) {
+        for (ch in text) {
+            if (cursorX >= width) {
+                cursorX = 0
+                if (cursorY < height - 1) {
+                    cursorY++
+                } else {
+                    insertEmptyLine()
+                    cursorY = height - 1
+                }
+            }
+
+            screen[cursorY][cursorX] = currentCell(ch)
+            cursorX++
+        }
+    }
+
 
     /**
      * Returns a visual representation of the screen with a border and cursor marker.
