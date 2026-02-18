@@ -108,6 +108,10 @@ class TerminalBuffer(
     fun getCurrentBackground(): Color = currentBg
     fun getCurrentStyles(): Set<Style> = currentStyles.toSet()
 
+    // -----------------
+    // Operations
+    // -----------------
+
     fun clearScreen() {
         for (row in 0 until height) {
             screen[row] = blankLine()
@@ -120,7 +124,97 @@ class TerminalBuffer(
         scrollback.clear()
     }
 
-    private fun currentCell(ch: Char): Cell = Cell(
+    fun insertEmptyLine() {
+        if (scrollback.size >= maxScrollbackLines) {
+            scrollback.removeFirst()
+        }
+        scrollback.addLast(screen[0])
+
+        // Shift all lines up
+        for (row in 0 until height - 1) {
+            screen[row] = screen[row + 1]
+        }
+        screen[height - 1] = blankLine()
+    }
+
+    fun fillLine(row: Int, ch: Char?) {
+        require(row in 0 until height) { "Row out of bounds" }
+        for (col in 0 until width) {
+            screen[row][col] = currentCell(ch)
+        }
+    }
+
+    // ----------------
+    // Content access
+    // ----------------
+
+    fun getScreenContent(): String = screen.joinToString("\n") { lineToString(it) }
+
+    fun getScrollbackContent(): String = scrollback.joinToString("\n") { lineToString(it) }
+
+    fun getAllContent(): String {
+        return buildString {
+            scrollback.forEach { line ->
+                append(lineToString(line))
+                append("\n")
+            }
+            screen.forEach { line ->
+                append(lineToString(line))
+                append("\n")
+            }
+        }.trimEnd()
+    }
+
+    fun getCell(x: Int, y: Int): Cell {
+        require(x in 0 until width) { "X out of bounds" }
+        require(y in 0 until height) { "Y out of bounds" }
+        return screen[y][x]
+    }
+
+    fun getScrollbackCell(x: Int, lineIndex: Int): Cell {
+        require(lineIndex in 0 until scrollback.size) { "Line index out of bounds" }
+        require(x in 0 until width) { "X out of bounds" }
+        return scrollback[lineIndex][x]
+    }
+
+    fun getLine(y: Int): String {
+        require(y in 0 until height) { "Y out of bounds" }
+        return lineToString(screen[y])
+    }
+
+    fun getScrollbackLine(lineIndex: Int): String {
+        require(lineIndex in 0 until scrollback.size) { "Line index out of bounds" }
+        return lineToString(scrollback[lineIndex])
+    }
+
+
+    /**
+     * Returns a visual representation of the screen with a border and cursor marker.
+     * Useful for debugging and test output.
+     */
+    override fun toString(): String = buildString {
+        val border = "+" + "-".repeat(width) + "+"
+        appendLine(border)
+
+        for (y in 0 until height) {
+            append('|')
+            for (x in 0 until width) {
+                if (x == cursorX && y == cursorY) {
+                    append('█')  // cursor marker
+                } else {
+                    val ch = screen[y][x].ch
+                    append(ch ?: ' ')
+                }
+            }
+            appendLine('|')
+        }
+
+        appendLine(border)
+        append("Cursor: ($cursorX, $cursorY)  Scrollback: ${scrollback.size}/$maxScrollbackLines lines")
+    }
+
+
+    private fun currentCell(ch: Char?): Cell = Cell(
         ch = ch,
         style = currentStyles,
         fg = currentFg,
@@ -129,8 +223,12 @@ class TerminalBuffer(
 
     private fun blankLine(): Array<Cell> = Array(width) { Cell.EMPTY }
 
-    private fun rowToString(row: List<Cell>): String =
-        row.joinToString(separator = "") { it.ch?.toString() ?: " " }
+    private fun lineToString(line: Array<Cell>): String {
+        return line.joinToString("") { cell ->
+            val ch = cell.ch
+            ch?.toString() ?: " "
+        }
+    }
 
     private fun clamp(value: Int, minValue: Int, maxValue: Int): Int =
         min(maxValue, max(minValue, value))
