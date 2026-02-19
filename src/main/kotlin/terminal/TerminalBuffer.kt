@@ -60,26 +60,37 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
     fun setCursorPosition(x: Int, y: Int) {
         cursorX = clamp(x, 0, width - 1)
         cursorY = clamp(y, 0, height - 1)
+        normalizeCursorColumn()
     }
 
     fun moveCursorUp(steps: Int = 1) {
         require(steps >= 0) { "Steps must be >= 0" }
         cursorY = max(0, cursorY - steps)
+        normalizeCursorColumn()
     }
 
     fun moveCursorDown(steps: Int = 1) {
         require(steps >= 0) { "Steps must be >= 0" }
         cursorY = min(height - 1, cursorY + steps)
+        normalizeCursorColumn()
     }
 
     fun moveCursorLeft(steps: Int = 1) {
         require(steps >= 0) { "Steps must be >= 0" }
-        cursorX = max(0, cursorX - steps)
+        repeat(steps) {
+            if (cursorX == 0) return
+            val target = cursorX - 1
+            cursorX = if (screen[cursorY][target].isWideContinuation) max(0, target - 1) else target
+        }
     }
 
     fun moveCursorRight(steps: Int = 1) {
         require(steps >= 0) { "Steps must be >= 0" }
-        cursorX = min(width - 1, cursorX + steps)
+        repeat(steps) {
+            if (cursorX >= width - 1) return
+            val next = cursorX + 1
+            cursorX = if (screen[cursorY][next].isWideContinuation) min(width - 1, next + 1) else next
+        }
     }
 
     // -----------------
@@ -236,21 +247,10 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
     // ----------------
 
     fun write(text: String) {
-        for (ch in text) {
-            if (cursorX >= width) {
-                // Mark the current line as soft-wrapped before moving to the next
-                screen[cursorY].isWrapped = true
-                cursorX = 0
-                if (cursorY < height - 1) {
-                    cursorY++
-                } else {
-                    insertEmptyLine()
-                    cursorY = height - 1
-                }
-            }
-
-            screen[cursorY][cursorX] = currentCell(ch)
-            cursorX++
+        for (token in WideChar.tokens(text)) {
+            ensureCursorReadyForWrite(token.width)
+            writeTokenAtCursor(token)
+            cursorX += token.width
         }
     }
 
@@ -409,8 +409,7 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
                 if (x == cursorX && combinedRowIndex == cursorCombinedIndex) {
                     append('█') // cursor marker
                 } else {
-                    val ch = line[x].ch
-                    append(ch ?: ' ')
+                    append(line[x].glyph ?: ' ')
                 }
             }
             appendLine('|')
@@ -425,14 +424,25 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
     }
 
     private fun currentCell(ch: Char?): Cell =
-            Cell(ch = ch, style = currentStyles.toSet(), fg = currentFg, bg = currentBg)
+            Cell(ch = ch, glyph = ch?.toString(), style = currentStyles.toSet(), fg = currentFg, bg = currentBg)
+
+    private fun currentCell(token: WideChar.Token): Cell =
+            Cell(
+                    ch = token.firstChar,
+                    glyph = token.text,
+                    style = currentStyles.toSet(),
+                    fg = currentFg,
+                    bg = currentBg
+            )
+
+    private fun currentWideContinuationCell(): Cell =
+            Cell.wideContinuation(style = currentStyles.toSet(), fg = currentFg, bg = currentBg)
 
     private fun blankLine(): Line = Line.blank(width)
 
     private fun lineToString(line: Line): String {
         return line.cells.joinToString("") { cell ->
-            val ch = cell.ch
-            ch?.toString() ?: " "
+            cell.glyph ?: " "
         }
     }
 
@@ -449,12 +459,72 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
             }
             // If there is still real content being carried to the next row,
             // mark this row as soft-wrapped.
-            if (row + 1 < height && carry.ch != null) {
+            if (row + 1 < height && !carry.isEmpty) {
                 screen[row].isWrapped = true
             }
             row++
             col = 0
         }
+    }
+
+    private fun ensureCursorReadyForWrite(cellWidth: Int) {
+        if (cursorX >= width || (cellWidth == 2 && cursorX == width - 1)) {
+            // Mark the current line as soft-wrapped before moving to the next
+            screen[cursorY].isWrapped = true
+            cursorX = 0
+            if (cursorY < height - 1) {
+                cursorY++
+            } else {
+                insertEmptyLine()
+                cursorY = height - 1
+            }
+        }
+    }
+
+    private fun writeTokenAtCursor(token: WideChar.Token) {
+        clearWideArtifactsAt(cursorX, cursorY)
+        screen[cursorY][cursorX] = currentCell(token)
+        if (token.width == 2) {
+            clearWideArtifactsAt(cursorX + 1, cursorY)
+            screen[cursorY][cursorX + 1] = currentWideContinuationCell()
+        }
+    }
+
+    private fun clearWideArtifactsAt(x: Int, y: Int) {
+        if (x !in 0 until width || y !in 0 until height) return
+
+        val cell = screen[y][x]
+        if (cell.isWideContinuation) {
+            screen[y][x] = Cell.EMPTY
+            if (x - 1 >= 0) {
+                val lead = screen[y][x - 1]
+                if (!lead.isWideContinuation && displayWidth(lead) == 2) {
+                    screen[y][x - 1] = Cell.EMPTY
+                }
+            }
+            return
+        }
+
+        if (!cell.isEmpty && displayWidth(cell) == 2) {
+            screen[y][x] = Cell.EMPTY
+            if (x + 1 < width && screen[y][x + 1].isWideContinuation) {
+                screen[y][x + 1] = Cell.EMPTY
+            }
+            return
+        }
+
+        screen[y][x] = Cell.EMPTY
+    }
+
+    private fun normalizeCursorColumn() {
+        if (screen[cursorY][cursorX].isWideContinuation) {
+            cursorX = max(0, cursorX - 1)
+        }
+    }
+
+    private fun displayWidth(cell: Cell): Int {
+        val glyph = cell.glyph ?: return 1
+        return WideChar.tokens(glyph).firstOrNull()?.width ?: 1
     }
 
     private fun advanceCursorAfterInsert() {
