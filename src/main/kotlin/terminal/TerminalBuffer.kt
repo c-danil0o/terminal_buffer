@@ -4,28 +4,28 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 2D grid of character cells with a cursor,
- * current drawing attributes, and scrollback history.
+ * 2D grid of character cells with a cursor, current drawing attributes, and scrollback history.
  *
  * Coordinate system:
- *   - x = column, 0-indexed from left
- *   - y = row,    0-indexed from top
- *   - (0, 0) is the top-left corner of the screen
+ * - x = column, 0-indexed from left
+ * - y = row, 0-indexed from top
+ * - (0, 0) is the top-left corner of the screen
  *
  * The buffer has two parts:
- *   - Screen:    last `height` lines, editable, what the user sees
- *   - Scrollback: lines that scrolled off the top, read-only history
+ * - Screen: last `height` lines, editable, what the user sees
+ * - Scrollback: lines that scrolled off the top, read-only history
  *
- * Each line carries an [Line.isWrapped] flag that records whether the
- * line break was caused by reaching the right edge (soft wrap) or by
- * an explicit newline / independent write (hard break).  This metadata
- * is needed for correct reflow when the terminal is resized.
+ * Each line carries an [Line.isWrapped] flag that records whether the line break was caused by
+ * reaching the right edge (soft wrap) or by an explicit newline / independent write (hard break).
+ * This metadata is needed for correct reflow when the terminal is resized.
  */
-class TerminalBuffer(
-    val width: Int,
-    val height: Int,
-    val maxScrollbackLines: Int
-) {
+class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
+    var width: Int = width
+        private set
+
+    var height: Int = height
+        private set
+
     init {
         require(width > 0) { "Width must be > 0" }
         require(height > 0) { "Height must be > 0" }
@@ -42,7 +42,7 @@ class TerminalBuffer(
     private var currentStyles: MutableSet<Style> = mutableSetOf()
 
     // The visible screen. screen[y]. Row-major, y=0 is top of screen.
-    private val screen: Array<Line> = Array(height) { blankLine() }
+    private var screen: Array<Line> = Array(height) { blankLine() }
 
     // Scrollback history. First = oldest line, last = most recent line
     private val scrollback: ArrayDeque<Line> = ArrayDeque()
@@ -169,15 +169,16 @@ class TerminalBuffer(
 
     fun getAllContent(): String {
         return buildString {
-            scrollback.forEach { line ->
-                append(lineToString(line))
-                append("\n")
-            }
-            screen.forEach { line ->
-                append(lineToString(line))
-                append("\n")
-            }
-        }.trimEnd()
+                    scrollback.forEach { line ->
+                        append(lineToString(line))
+                        append("\n")
+                    }
+                    screen.forEach { line ->
+                        append(lineToString(line))
+                        append("\n")
+                    }
+                }
+                .trimEnd()
     }
 
     fun getCell(x: Int, y: Int): Cell {
@@ -228,7 +229,7 @@ class TerminalBuffer(
     }
 
     fun getViewportContent(): String =
-        (0 until height).joinToString("\n") { row -> getViewportLine(row) }
+            (0 until height).joinToString("\n") { row -> getViewportLine(row) }
 
     // ----------------
     // Editing
@@ -260,10 +261,139 @@ class TerminalBuffer(
         }
     }
 
+    // ----------------
+    // Resize
+    // ----------------
 
     /**
-     * Returns a visual representation of the screen (terminal viewport) with a border and cursor marker.
-     * Useful for debugging and test output.
+     * Resizes the terminal to [newWidth] x [newHeight].
+     *
+     * Content is reflowed using [Line.isWrapped] flags:
+     * 1. All physical lines (scrollback + screen) are grouped into logical lines.
+     * ```
+     *      Consecutive lines where all but the last have isWrapped=true form one logical line.
+     * ```
+     * 2. Trailing empty cells are trimmed from each logical line.
+     * 3. Each logical line is re-wrapped at the new width.
+     * 4. The resulting physical lines are distributed into new scrollback and screen.
+     * 5. Cursor is reset to (0, 0).
+     */
+    fun resize(newWidth: Int, newHeight: Int) {
+        require(newWidth > 0) { "Width must be > 0" }
+        require(newHeight > 0) { "Height must be > 0" }
+
+        if (newWidth == width && newHeight == height) return
+
+        val allLines = collectAllPhysicalLines()
+        trimTrailingBlankFillerLines(allLines)
+
+        val logicalLines = buildLogicalLines(allLines)
+        val physicalLines = reflowLogicalLines(logicalLines, newWidth)
+        applyResizeResult(newWidth, newHeight, physicalLines)
+    }
+
+    private data class LogicalLine(val cells: List<Cell>)
+
+    private fun collectAllPhysicalLines(): MutableList<Line> =
+            buildList(scrollback.size + height) {
+                        addAll(scrollback)
+                        addAll(screen)
+                    }
+                    .toMutableList()
+
+    private fun trimTrailingBlankFillerLines(allLines: MutableList<Line>) {
+        while (allLines.isNotEmpty()) {
+            val last = allLines.last()
+            if (last.isWrapped || last.cells.any { !it.isEmpty }) break
+            allLines.removeAt(allLines.size - 1)
+        }
+    }
+
+    // Groups physical lines into logical lines based on soft wrap metadata. (no length limit)
+    private fun buildLogicalLines(allLines: List<Line>): List<LogicalLine> {
+        val logicalLines = mutableListOf<LogicalLine>()
+        var groupStart = 0
+
+        while (groupStart < allLines.size) {
+            var groupEnd = groupStart
+            while (groupEnd < allLines.lastIndex && allLines[groupEnd].isWrapped) {
+                groupEnd++
+            }
+
+            val mergedCells = mutableListOf<Cell>()
+            for (lineIdx in groupStart..groupEnd) {
+                mergedCells.addAll(allLines[lineIdx].cells)
+            }
+
+            while (mergedCells.isNotEmpty() && mergedCells.last().isEmpty) {
+                mergedCells.removeAt(mergedCells.size - 1)
+            }
+
+            logicalLines.add(LogicalLine(cells = mergedCells))
+            groupStart = groupEnd + 1
+        }
+
+        return logicalLines
+    }
+
+    private fun reflowLogicalLines(
+            logicalLines: List<LogicalLine>,
+            newWidth: Int
+    ): MutableList<Line> {
+        val physicalLines = mutableListOf<Line>()
+
+        for (logical in logicalLines) {
+            if (logical.cells.isEmpty()) {
+                physicalLines.add(Line.blank(newWidth))
+                continue
+            }
+
+            var offset = 0
+            while (offset < logical.cells.size) {
+                val end = min(offset + newWidth, logical.cells.size)
+                val chunk = logical.cells.subList(offset, end)
+                val cells =
+                        Array(newWidth) { col -> if (col < chunk.size) chunk[col] else Cell.EMPTY }
+                val isWrapped = end < logical.cells.size
+                physicalLines.add(Line(cells, isWrapped))
+                offset = end
+            }
+        }
+
+        return physicalLines
+    }
+
+    private fun applyResizeResult(newWidth: Int, newHeight: Int, lines: MutableList<Line>) {
+
+        while (lines.size < newHeight) {
+            lines.add(Line.blank(newWidth))
+        }
+
+        val screenStart = lines.size - newHeight
+
+        width = newWidth
+        height = newHeight
+
+        scrollback.clear()
+        for (i in 0 until screenStart) {
+            scrollback.addLast(lines[i])
+        }
+        while (scrollback.size > maxScrollbackLines) {
+            scrollback.removeFirst()
+        }
+
+        screen = Array(newHeight) { row -> lines[screenStart + row] }
+
+        cursorX = 0
+        cursorY = 0
+
+        viewportOffsetFromBottom = 0
+        clampViewport()
+    }
+
+    /**
+     * Returns a visual representation of the screen (terminal viewport) with a border and cursor
+     * marker. Useful for debugging and test output.
      */
     override fun toString(): String = buildString {
         val border = "+" + "-".repeat(width) + "+"
@@ -277,7 +407,7 @@ class TerminalBuffer(
             val combinedRowIndex = topIndex + viewportRow
             for (x in 0 until width) {
                 if (x == cursorX && combinedRowIndex == cursorCombinedIndex) {
-                    append('█')  // cursor marker
+                    append('█') // cursor marker
                 } else {
                     val ch = line[x].ch
                     append(ch ?: ' ')
@@ -288,19 +418,14 @@ class TerminalBuffer(
 
         appendLine(border)
         append(
-            "Cursor: ($cursorX, $cursorY)  " +
-                "Scrollback: ${scrollback.size}/$maxScrollbackLines lines  " +
-                "Viewport offset: $viewportOffsetFromBottom"
+                "Cursor: ($cursorX, $cursorY)  " +
+                        "Scrollback: ${scrollback.size}/$maxScrollbackLines lines  " +
+                        "Viewport offset: $viewportOffsetFromBottom"
         )
     }
 
-
-    private fun currentCell(ch: Char?): Cell = Cell(
-        ch = ch,
-        style = currentStyles.toSet(),
-        fg = currentFg,
-        bg = currentBg
-    )
+    private fun currentCell(ch: Char?): Cell =
+            Cell(ch = ch, style = currentStyles.toSet(), fg = currentFg, bg = currentBg)
 
     private fun blankLine(): Line = Line.blank(width)
 
@@ -366,5 +491,5 @@ class TerminalBuffer(
     }
 
     private fun clamp(value: Int, minValue: Int, maxValue: Int): Int =
-        min(maxValue, max(minValue, value))
+            min(maxValue, max(minValue, value))
 }
