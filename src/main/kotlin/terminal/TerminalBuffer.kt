@@ -297,7 +297,7 @@ class TerminalBuffer(
 
     private fun currentCell(ch: Char?): Cell = Cell(
         ch = ch,
-        style = currentStyles,
+        style = currentStyles.toSet(),
         fg = currentFg,
         bg = currentBg
     )
