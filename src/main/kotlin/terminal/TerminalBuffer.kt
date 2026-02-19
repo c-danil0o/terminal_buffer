@@ -15,6 +15,11 @@ import kotlin.math.min
  * The buffer has two parts:
  *   - Screen:    last `height` lines, editable, what the user sees
  *   - Scrollback: lines that scrolled off the top, read-only history
+ *
+ * Each line carries an [Line.isWrapped] flag that records whether the
+ * line break was caused by reaching the right edge (soft wrap) or by
+ * an explicit newline / independent write (hard break).  This metadata
+ * is needed for correct reflow when the terminal is resized.
  */
 class TerminalBuffer(
     val width: Int,
@@ -36,11 +41,11 @@ class TerminalBuffer(
     private var currentBg: Color = Color.DEFAULT
     private var currentStyles: MutableSet<Style> = mutableSetOf()
 
-    // The visible screen. screen[y][x]. Row-major, y=0 is top of screen.
-    private val screen: Array<Array<Cell>> = Array(height) { blankLine() }
+    // The visible screen. screen[y]. Row-major, y=0 is top of screen.
+    private val screen: Array<Line> = Array(height) { blankLine() }
 
     // Scrollback history. First = oldest line, last = most recent line
-    private val scrollback: ArrayDeque<Array<Cell>> = ArrayDeque()
+    private val scrollback: ArrayDeque<Line> = ArrayDeque()
     // Number of lines the user is scrolled up from the live bottom.
     private var viewportOffsetFromBottom: Int = 0
 
@@ -150,6 +155,8 @@ class TerminalBuffer(
         for (col in 0 until width) {
             screen[row][col] = currentCell(ch)
         }
+        // Filling a line explicitly is not a soft wrap
+        screen[row].isWrapped = false
     }
 
     // ----------------
@@ -217,7 +224,7 @@ class TerminalBuffer(
 
     fun getViewportLine(row: Int): String {
         require(row in 0 until height) { "Row out of bounds" }
-        return lineToString(viewportLineCells(row))
+        return lineToString(viewportLine(row))
     }
 
     fun getViewportContent(): String =
@@ -230,6 +237,8 @@ class TerminalBuffer(
     fun write(text: String) {
         for (ch in text) {
             if (cursorX >= width) {
+                // Mark the current line as soft-wrapped before moving to the next
+                screen[cursorY].isWrapped = true
                 cursorX = 0
                 if (cursorY < height - 1) {
                     cursorY++
@@ -257,7 +266,7 @@ class TerminalBuffer(
 
         for (viewportRow in 0 until height) {
             append('|')
-            val line = viewportLineCells(viewportRow)
+            val line = viewportLine(viewportRow)
             val combinedRowIndex = topIndex + viewportRow
             for (x in 0 until width) {
                 if (x == cursorX && combinedRowIndex == cursorCombinedIndex) {
@@ -286,10 +295,10 @@ class TerminalBuffer(
         bg = currentBg
     )
 
-    private fun blankLine(): Array<Cell> = Array(width) { Cell.EMPTY }
+    private fun blankLine(): Line = Line.blank(width)
 
-    private fun lineToString(line: Array<Cell>): String {
-        return line.joinToString("") { cell ->
+    private fun lineToString(line: Line): String {
+        return line.cells.joinToString("") { cell ->
             val ch = cell.ch
             ch?.toString() ?: " "
         }
@@ -306,7 +315,7 @@ class TerminalBuffer(
         return max(0, totalLines - height - viewportOffsetFromBottom)
     }
 
-    private fun viewportLineCells(viewportRow: Int): Array<Cell> {
+    private fun viewportLine(viewportRow: Int): Line {
         val combinedIndex = viewportTopCombinedIndex() + viewportRow
         return if (combinedIndex < scrollback.size) {
             scrollback[combinedIndex]
