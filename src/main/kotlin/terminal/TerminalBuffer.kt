@@ -247,7 +247,12 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
     // ----------------
 
     fun write(text: String) {
-        for (token in WideChar.tokens(text)) {
+        WideChar.forEachToken(text) { rawToken ->
+            val token = if (rawToken.width == 2 && width == 1) {
+                WideChar.Token(text = "?", firstChar = '?', width = 1)
+            } else {
+                rawToken
+            }
             ensureCursorReadyForWrite(token.width)
             writeTokenAtCursor(token)
             cursorX += token.width
@@ -255,9 +260,8 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
     }
 
     fun insert(text: String) {
-        for (ch in text) {
-            insertCharAtCursor(ch)
-            advanceCursorAfterInsert()
+        WideChar.forEachToken(text) { token ->
+            insertTokenAtCursor(token)
         }
     }
 
@@ -270,9 +274,6 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
      *
      * Content is reflowed using [Line.isWrapped] flags:
      * 1. All physical lines (scrollback + screen) are grouped into logical lines.
-     * ```
-     *      Consecutive lines where all but the last have isWrapped=true form one logical line.
-     * ```
      * 2. Trailing empty cells are trimmed from each logical line.
      * 3. Each logical line is re-wrapped at the new width.
      * 4. The resulting physical lines are distributed into new scrollback and screen.
@@ -293,6 +294,7 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
     }
 
     private data class LogicalLine(val cells: List<Cell>)
+    private data class DisplayToken(val lead: Cell, val width: Int)
 
     private fun collectAllPhysicalLines(): MutableList<Line> =
             buildList(scrollback.size + height) {
@@ -350,7 +352,17 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
 
             var offset = 0
             while (offset < logical.cells.size) {
-                val end = min(offset + newWidth, logical.cells.size)
+                var end = min(offset + newWidth, logical.cells.size)
+                if (end < logical.cells.size) {
+                    val boundaryLead = logical.cells[end - 1]
+                    val boundaryContinuation = logical.cells[end]
+                    if (isWideLead(boundaryLead) && boundaryContinuation.isWideContinuation) {
+                        end--
+                    }
+                }
+                if (end == offset) {
+                    end = min(offset + 1, logical.cells.size)
+                }
                 val chunk = logical.cells.subList(offset, end)
                 val cells =
                         Array(newWidth) { col -> if (col < chunk.size) chunk[col] else Cell.EMPTY }
@@ -446,25 +458,14 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
         }
     }
 
-    private fun insertCharAtCursor(ch: Char) {
-        var carry = currentCell(ch)
-        var row = cursorY
-        var col = cursorX
+    private fun insertTokenAtCursor(token: WideChar.Token) {
+        val insertToken = toInsertDisplayToken(token)
+        val stream = ArrayDeque<DisplayToken>()
+        stream.addLast(insertToken)
+        extractDisplayTokensFromScreen(cursorX, cursorY).forEach { stream.addLast(it) }
 
-        while (row < height) {
-            for (x in col until width) {
-                val previous = screen[row][x]
-                screen[row][x] = carry
-                carry = previous
-            }
-            // If there is still real content being carried to the next row,
-            // mark this row as soft-wrapped.
-            if (row + 1 < height && !carry.isEmpty) {
-                screen[row].isWrapped = true
-            }
-            row++
-            col = 0
-        }
+        renderDisplayTokensFrom(cursorX, cursorY, stream)
+        advanceCursorAfterInsert(insertToken.width)
     }
 
     private fun ensureCursorReadyForWrite(cellWidth: Int) {
@@ -523,20 +524,102 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
     }
 
     private fun displayWidth(cell: Cell): Int {
+        if (cell.isWideContinuation) return 1
         val glyph = cell.glyph ?: return 1
-        return WideChar.tokens(glyph).firstOrNull()?.width ?: 1
+        return WideChar.width(glyph)
     }
 
-    private fun advanceCursorAfterInsert() {
-        cursorX++
-        if (cursorX < width) return
+    private fun isWideLead(cell: Cell): Boolean =
+            !cell.isWideContinuation && displayWidth(cell) == 2
 
-        cursorX = 0
-        if (cursorY < height - 1) {
-            cursorY++
-        } else {
-            cursorX = width - 1
-            cursorY = height - 1
+    private fun toInsertDisplayToken(token: WideChar.Token): DisplayToken {
+        if (token.width == 2 && width == 1) {
+            return DisplayToken(lead = currentCell('?'), width = 1)
+        }
+        return DisplayToken(lead = currentCell(token), width = token.width)
+    }
+
+    private fun extractDisplayTokensFromScreen(startX: Int, startY: Int): List<DisplayToken> {
+        val tokens = mutableListOf<DisplayToken>()
+        for (row in startY until height) {
+            var col = if (row == startY) startX else 0
+            while (col < width) {
+                val token = readDisplayTokenAt(row, col)
+                tokens.add(token)
+                col += token.width
+            }
+        }
+        return tokens
+    }
+
+    private fun readDisplayTokenAt(row: Int, col: Int): DisplayToken {
+        val cell = screen[row][col]
+        if (cell.isWideContinuation) return DisplayToken(Cell.EMPTY, 1)
+        if (isWideLeadAt(row, col)) return DisplayToken(cell, 2)
+        if (isWideLead(cell)) return DisplayToken(Cell.EMPTY, 1)
+        return DisplayToken(cell, 1)
+    }
+
+    private fun isWideLeadAt(row: Int, col: Int): Boolean {
+        if (col + 1 >= width) return false
+        val lead = screen[row][col]
+        val continuation = screen[row][col + 1]
+        return isWideLead(lead) && continuation.isWideContinuation
+    }
+
+    private fun continuationForLead(lead: Cell): Cell =
+            Cell.wideContinuation(style = lead.style, fg = lead.fg, bg = lead.bg)
+
+    private fun renderDisplayTokensFrom(
+            startX: Int,
+            startY: Int,
+            stream: ArrayDeque<DisplayToken>
+    ) {
+        for (rowIndex in startY until height) {
+            val rowStart = if (rowIndex == startY) startX else 0
+            for (x in rowStart until width) {
+                screen[rowIndex][x] = Cell.EMPTY
+            }
+
+            var col = rowStart
+            while (col < width && stream.isNotEmpty()) {
+                val token = stream.first()
+                if (token.width == 1) {
+                    screen[rowIndex][col] = token.lead
+                    stream.removeFirst()
+                    col++
+                    continue
+                }
+
+                if (col == width - 1) {
+                    // Keep last cell blank and place the wide token on the next row.
+                    col++
+                    continue
+                }
+
+                screen[rowIndex][col] = token.lead
+                screen[rowIndex][col + 1] = continuationForLead(token.lead)
+                stream.removeFirst()
+                col += 2
+            }
+
+            screen[rowIndex].isWrapped = rowIndex < height - 1 && stream.isNotEmpty()
+        }
+    }
+
+    private fun advanceCursorAfterInsert(steps: Int = 1) {
+        require(steps >= 0) { "Steps must be >= 0" }
+        repeat(steps) {
+            cursorX++
+            if (cursorX < width) return@repeat
+
+            cursorX = 0
+            if (cursorY < height - 1) {
+                cursorY++
+            } else {
+                cursorX = width - 1
+                cursorY = height - 1
+            }
         }
     }
 

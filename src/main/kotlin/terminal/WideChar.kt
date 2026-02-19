@@ -14,17 +14,27 @@ object WideChar {
         val width: Int
     )
 
-    fun tokens(text: String): List<Token> {
-        val result = mutableListOf<Token>()
+    fun forEachToken(text: String, onToken: (Token) -> Unit) {
         var index = 0
         while (index < text.length) {
             val codePoint = Character.codePointAt(text, index)
             val codePointText = String(Character.toChars(codePoint))
             val firstChar = if (codePointText.length == 1) codePointText[0] else null
-            result.add(Token(codePointText, firstChar, cellWidth(codePoint)))
+            onToken(Token(codePointText, firstChar, cellWidth(codePoint)))
             index += Character.charCount(codePoint)
         }
+    }
+
+    fun tokens(text: String): List<Token> {
+        val result = mutableListOf<Token>()
+        forEachToken(text) { result.add(it) }
         return result
+    }
+
+    fun width(glyph: String): Int {
+        if (glyph.isEmpty()) return 1
+        val codePoint = Character.codePointAt(glyph, 0)
+        return cellWidth(codePoint)
     }
 
     private fun cellWidth(codePoint: Int): Int {
