@@ -253,6 +253,13 @@ class TerminalBuffer(
         }
     }
 
+    fun insert(text: String) {
+        for (ch in text) {
+            insertCharAtCursor(ch)
+            advanceCursorAfterInsert()
+        }
+    }
+
 
     /**
      * Returns a visual representation of the screen (terminal viewport) with a border and cursor marker.
@@ -301,6 +308,40 @@ class TerminalBuffer(
         return line.cells.joinToString("") { cell ->
             val ch = cell.ch
             ch?.toString() ?: " "
+        }
+    }
+
+    private fun insertCharAtCursor(ch: Char) {
+        var carry = currentCell(ch)
+        var row = cursorY
+        var col = cursorX
+
+        while (row < height) {
+            for (x in col until width) {
+                val previous = screen[row][x]
+                screen[row][x] = carry
+                carry = previous
+            }
+            // If there is still real content being carried to the next row,
+            // mark this row as soft-wrapped.
+            if (row + 1 < height && carry.ch != null) {
+                screen[row].isWrapped = true
+            }
+            row++
+            col = 0
+        }
+    }
+
+    private fun advanceCursorAfterInsert() {
+        cursorX++
+        if (cursorX < width) return
+
+        cursorX = 0
+        if (cursorY < height - 1) {
+            cursorY++
+        } else {
+            cursorX = width - 1
+            cursorY = height - 1
         }
     }
 
