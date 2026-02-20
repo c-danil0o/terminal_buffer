@@ -462,7 +462,7 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
         val insertToken = toInsertDisplayToken(token)
         val stream = ArrayDeque<DisplayToken>()
         stream.addLast(insertToken)
-        extractDisplayTokensFromScreen(cursorX, cursorY).forEach { stream.addLast(it) }
+        appendDisplayTokensFromScreen(cursorX, cursorY, stream)
 
         renderDisplayTokensFrom(cursorX, cursorY, stream)
         advanceCursorAfterInsert(insertToken.width)
@@ -539,17 +539,19 @@ class TerminalBuffer(width: Int, height: Int, val maxScrollbackLines: Int) {
         return DisplayToken(lead = currentCell(token), width = token.width)
     }
 
-    private fun extractDisplayTokensFromScreen(startX: Int, startY: Int): List<DisplayToken> {
-        val tokens = mutableListOf<DisplayToken>()
+    private fun appendDisplayTokensFromScreen(
+            startX: Int,
+            startY: Int,
+            stream: ArrayDeque<DisplayToken>
+    ) {
         for (row in startY until height) {
             var col = if (row == startY) startX else 0
             while (col < width) {
                 val token = readDisplayTokenAt(row, col)
-                tokens.add(token)
+                stream.addLast(token)
                 col += token.width
             }
         }
-        return tokens
     }
 
     private fun readDisplayTokenAt(row: Int, col: Int): DisplayToken {
